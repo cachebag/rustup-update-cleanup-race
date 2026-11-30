@@ -1,0 +1,197 @@
+diff --git a/src/cli/rustup_mode.rs b/src/cli/rustup_mode.rs
+index 69f76b87..500d7198 100644
+--- a/src/cli/rustup_mode.rs
++++ b/src/cli/rustup_mode.rs
+@@ -1194,6 +1194,9 @@ async fn update(
+         exit_code &= common::update_all_channels(cfg, opts.force, opts.check).await?;
+         exit_code &= self_update_mode.update(should_self_update, &dl_cfg).await?;
+ 
++        // EXPERIMENT ONLY: park right before the cleanup.
++        #[cfg(feature = "test")]
++        cfg.process.checkpoint("update-before-cleanup");
+         info!("cleaning up downloads & tmp directories");
+         utils::delete_dir_contents_following_links(&cfg.download_dir);
+         dl_cfg.tmp_cx.clean();
+diff --git a/src/dist/download.rs b/src/dist/download.rs
+index c7734121..24395776 100644
+--- a/src/dist/download.rs
++++ b/src/dist/download.rs
+@@ -152,6 +152,8 @@ impl<'a> DownloadCfg<'a> {
+             }
+         } else {
+             debug!(url = url.as_ref(), "checksum passed");
++            #[cfg(feature = "test")]
++            self.process.checkpoint(CHECKPOINT_DOWNLOAD_BEFORE_RENAME);
+             utils::rename(
+                 "downloaded",
+                 &partial_file_path,
+@@ -543,3 +545,6 @@ impl ops::Deref for File {
+         self.path.as_path()
+     }
+ }
++
++#[cfg(feature = "test")]
++pub const CHECKPOINT_DOWNLOAD_BEFORE_RENAME: &str = "download-before-rename";
+diff --git a/src/dist/manifestation.rs b/src/dist/manifestation.rs
+index 4aa9817f..a1d4b316 100644
+--- a/src/dist/manifestation.rs
++++ b/src/dist/manifestation.rs
+@@ -861,6 +861,18 @@ impl ComponentInstall {
+             self.io_executor,
+         )?;
+ 
++        // EXPERIMENT ONLY: park once the component is unpacked into `tmp/`.
++        #[cfg(feature = "test")]
++        if std::env::var("RUSTUP_TEST_CHECKPOINT").as_deref() == Ok(CHECKPOINT_COMPONENT_UNPACKED) {
++            let home = std::path::PathBuf::from(std::env::var_os("RUSTUP_HOME").unwrap());
++            let marker =
++                crate::test::checkpoint_path(home.parent().unwrap(), CHECKPOINT_COMPONENT_UNPACKED);
++            std::fs::write(&marker, CHECKPOINT_COMPONENT_UNPACKED).unwrap();
++            while marker.exists() {
++                std::thread::sleep(std::time::Duration::from_millis(10));
++            }
++        }
++
+         // If the package doesn't contain the component that the
+         // manifest says it does then somebody must be playing a joke on us.
+         if !package.contains(&pkg_name, Some(short_pkg_name)) {
+@@ -888,3 +900,6 @@ const MANIFEST_HEADER_SIZE_LIMIT: u64 = 128;
+ 
+ #[cfg(feature = "test")]
+ pub const CHECKPOINT_UPDATE_BEFORE_METADATA: &str = "update-before-metadata";
++
++#[cfg(feature = "test")]
++pub const CHECKPOINT_COMPONENT_UNPACKED: &str = "component-unpacked";
+diff --git a/tests/suite/cli_crash.rs b/tests/suite/cli_crash.rs
+index 7752afad..84600a08 100644
+--- a/tests/suite/cli_crash.rs
++++ b/tests/suite/cli_crash.rs
+@@ -1,6 +1,9 @@
+ use rustup::{
+-    dist::manifestation::CHECKPOINT_UPDATE_BEFORE_METADATA,
+-    test::{CliTestContext, Scenario},
++    dist::{
++        download::CHECKPOINT_DOWNLOAD_BEFORE_RENAME,
++        manifestation::{CHECKPOINT_COMPONENT_UNPACKED, CHECKPOINT_UPDATE_BEFORE_METADATA},
++    },
++    test::{CliTestContext, Scenario, this_host_tuple},
+ };
+ 
+ #[tokio::test]
+@@ -21,3 +24,116 @@ async fn interrupted_install_can_be_retried() {
+         .await
+         .is_ok();
+ }
++
++/// `rustup update` with nothing to do wipes `downloads/` under an install of another toolchain.
++#[tokio::test]
++async fn update_wipes_downloads_of_concurrent_install() {
++    let cx = CliTestContext::new(Scenario::SimpleV2).await;
++    cx.config
++        .expect(["rustup", "toolchain", "install", "stable"])
++        .await
++        .is_ok();
++
++    let parked = cx.spawn_at(
++        CHECKPOINT_DOWNLOAD_BEFORE_RENAME,
++        ["rustup", "toolchain", "install", "nightly"],
++    );
++    cx.config
++        .expect(["rustup", "update", "--no-self-update"])
++        .await
++        .is_ok();
++
++    parked
++        .resume()
++        .with_stderr(snapbox::str![[r#"
++...
++error: component download failed for [..]: could not rename 'downloaded' file from '[..].partial' to '[..]':[..]
++...
++"#]])
++        .is_err();
++}
++
++/// `rustup update` with nothing to do wipes `tmp/` under an install of another toolchain.
++#[tokio::test]
++async fn update_wipes_tmp_of_concurrent_install() {
++    let cx = CliTestContext::new(Scenario::SimpleV2).await;
++    cx.config
++        .expect(["rustup", "toolchain", "install", "stable"])
++        .await
++        .is_ok();
++
++    let parked = cx.spawn_at(
++        CHECKPOINT_COMPONENT_UNPACKED,
++        ["rustup", "toolchain", "install", "nightly"],
++    );
++    cx.config
++        .expect(["rustup", "update", "--no-self-update"])
++        .await
++        .is_ok();
++
++    parked
++        .resume()
++        .with_stderr(snapbox::str![[r#"
++...
++error: could not read package manifest file: '[..]manifest.in':[..]
++...
++"#]])
++        .is_err();
++}
++
++/// `rustup update` wipes the rollback backups of a concurrent update, so that update cannot roll
++/// back when it fails and the toolchain it was replacing is left unusable.
++#[tokio::test]
++async fn update_wipes_rollback_backups_of_concurrent_update() {
++    let mut cx = CliTestContext::new(Scenario::None).await;
++    let cleaner;
++    {
++        let cx = cx.with_dist_dir(Scenario::ArchivesV2_2015_01_01);
++        cx.config
++            .expect(["rustup", "toolchain", "install", "nightly"])
++            .await
++            .is_ok();
++        cx.config
++            .expect(["rustc", "+nightly", "--version"])
++            .await
++            .is_ok();
++        // Has nothing to update, and is about to clean up.
++        cleaner = cx.spawn_at(
++            "update-before-cleanup",
++            ["rustup", "update", "--no-self-update"],
++        );
++    }
++
++    // A newer nightly is published, and another process starts updating to it.
++    let cx = cx.with_dist_dir(Scenario::SimpleV2);
++    let updater = cx.spawn_at(
++        CHECKPOINT_COMPONENT_UNPACKED,
++        ["rustup", "update", "nightly", "--no-self-update"],
++    );
++
++    cleaner.resume().is_ok();
++    updater
++        .resume()
++        .with_stderr(snapbox::str![[r#"
++...
++info: rolling back changes
++error: could not rename 'component' file from '[..]' to '[..]':[..]
++...
++"#]])
++        .is_err();
++
++    // The toolchain that was installed and working before the update is gone.
++    assert!(
++        !cx.config
++            .rustupdir
++            .has(format!("toolchains/nightly-{}/bin", this_host_tuple()))
++    );
++    cx.config
++        .expect(["rustc", "+nightly", "--version"])
++        .await
++        .with_stderr(snapbox::str![[r#"
++error: the 'rustc[EXE]' binary, normally provided by the 'rustc' component, is not applicable to the 'nightly-[HOST_TUPLE]' toolchain
++
++"#]])
++        .is_err();
++}
